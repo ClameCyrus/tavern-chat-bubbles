@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { createEchoTheaterEnhancer } from './echo-theater';
 import { materializeGeneratedContent, restoreGeneratedContent } from './generated-content';
 import { createQianyeTheaterEnhancer } from './qianye-theater';
+import { createScriptDisplay } from './script-display';
 
 declare const $: any;
 declare const toastr: any;
@@ -136,7 +137,7 @@ type ChatMessagePatch = {
   data?: Record<string, any>;
 };
 
-const SCRIPT_VERSION = '2.5';
+const SCRIPT_VERSION = '2.6';
 const LOG_PREFIX = `[用户名替换脚本V${SCRIPT_VERSION}]`;
 const DEFAULT_CUSTOM_PROFILE_ID = 'profile-1';
 const DEFAULT_CUSTOM_THEME_PROFILE_ID = 'theme-1';
@@ -234,6 +235,8 @@ const SettingsSchema = z
 
     // 是否同时替换聊天楼层标题中的用户/角色名称
     replace_message_header_names: z.boolean().default(false),
+
+    replace_script_display: z.boolean().default(true),
 
     // 是否替换“回声小剧场”的角色标题与 Shadow DOM 正文
     replace_echo_theater: z.boolean().default(false),
@@ -1056,7 +1059,7 @@ function makeReplacementNode(
   const shouldShowText = hasText && (!hasImage || displayMode !== 'image_only');
 
   if (shouldShowImage) {
-    const alt = plainText || original || 'replaced';
+    const alt = plainText || '已遮盖';
     const image = makeReplacementImage(ownerDocument, image_url, alt, shouldShowText && text ? '0.35em' : '0');
 
     if (!shouldShowText) {
@@ -1280,7 +1283,11 @@ function shouldSkipReplacementElement(parent: HTMLElement, root: HTMLElement): b
   if (isInsideTavernHelperFrontendSource(parent)) return true;
 
   // 仍跳过表单、可执行内容、本脚本节点和 st-chatu8 交互区域。
-  if (parent.closest(`textarea, script, style, .${REPLACEMENT_CLASS}, ${ST_CHATU8_MANAGED_SELECTOR}`)) {
+  if (
+    parent.closest(
+      `input, textarea, select, [contenteditable]:not([contenteditable="false"]), [data-th-mask-ignore], script, style, .${REPLACEMENT_CLASS}, ${ST_CHATU8_MANAGED_SELECTOR}`,
+    )
+  ) {
     return true;
   }
 
@@ -1361,35 +1368,40 @@ function replaceTextNodesByMatcher(root: HTMLElement, matcher: CompiledMatcher, 
   }
 
   for (const node of nodes) {
-    const src = node.nodeValue ?? '';
-    if (!src) continue;
-
-    let last = 0;
-    let changed = false;
-    const ownerDocument = root.ownerDocument;
-    const frag = ownerDocument.createDocumentFragment();
-
-    while (true) {
-      const match = findNextTokenMatch(src, matcher, last);
-      if (!match) break;
-
-      if (match.start > last) {
-        frag.appendChild(ownerDocument.createTextNode(src.slice(last, match.start)));
-      }
-
-      frag.appendChild(makeReplacementNode(match.token, match.rule, settings, ownerDocument));
-      last = match.end;
-      changed = true;
-    }
-
-    if (!changed) continue;
-
-    if (last < src.length) {
-      frag.appendChild(ownerDocument.createTextNode(src.slice(last)));
-    }
-
-    node.parentNode?.replaceChild(frag, node);
+    const frag = replacementFragment(node, matcher, settings);
+    if (frag) node.replaceWith(frag);
   }
+}
+
+function replacementFragment(node: Text, matcher: CompiledMatcher, settings: Settings) {
+  const src = node.nodeValue ?? '';
+  if (!src) return null;
+
+  let last = 0;
+  let changed = false;
+  const ownerDocument = node.ownerDocument;
+  const frag = ownerDocument.createDocumentFragment();
+
+  while (true) {
+    const match = findNextTokenMatch(src, matcher, last);
+    if (!match) break;
+
+    if (match.start > last) {
+      frag.appendChild(ownerDocument.createTextNode(src.slice(last, match.start)));
+    }
+
+    frag.appendChild(makeReplacementNode(match.token, match.rule, settings, ownerDocument));
+    last = match.end;
+    changed = true;
+  }
+
+  if (!changed) return null;
+
+  if (last < src.length) {
+    frag.appendChild(ownerDocument.createTextNode(src.slice(last)));
+  }
+
+  return frag;
 }
 
 function stabilizeReplacementLayout(root: HTMLElement) {
@@ -2588,7 +2600,7 @@ function buildSettingsOverlay(
     $helpModal,
   );
   registerMeta(
-    '附加打码默认关闭，回声与千夜可分别开启，仅修改显示。千夜复制、保存与编辑保留原文；开启或改规则会重绘，暂不处理内部脚本新增文字。',
+    '脚本界面打码默认开启，覆盖动态注释、开放式状态栏和标记过的脚本窗口。回声与千夜仍可单独开启。千夜复制、保存与编辑保留原文。',
     $helpModal,
   );
 
@@ -2654,6 +2666,11 @@ function buildSettingsOverlay(
   p$('<span>').text('附加界面打码').appendTo($additionalSummary);
   p$('<span aria-hidden="true">').addClass('TH-user-name-additional-chevron').text('⌄').appendTo($additionalSummary);
   const $additionalContent = p$('<div>').addClass('TH-user-name-additional-content').appendTo($additionalOptions);
+  const $scriptRow = p$('<label>')
+    .css({ display: 'flex', gap: '8px', 'align-items': 'center' })
+    .appendTo($additionalContent);
+  const $scriptDisplay = p$('<input type="checkbox">').appendTo($scriptRow);
+  p$('<span>').text('脚本界面打码').appendTo($scriptRow);
   const $echoTheaterRow = p$('<label>')
     .css({ display: 'flex', gap: '8px', 'align-items': 'center' })
     .appendTo($additionalContent);
@@ -3478,6 +3495,7 @@ ${scopedRoot} button {
     $enabled.prop('checked', s.enabled);
     $contentReplace.prop('checked', s.replace_message_content);
     $headerNames.prop('checked', s.replace_message_header_names);
+    $scriptDisplay.prop('checked', s.replace_script_display);
     $echoTheater.prop('checked', s.replace_echo_theater);
     $qianyeTheater.prop('checked', s.replace_qianye_theater);
     $additionalOptions.prop('open', false);
@@ -3537,6 +3555,7 @@ ${scopedRoot} button {
       enabled: $enabled.prop('checked'),
       replace_message_content: $contentReplace.prop('checked'),
       replace_message_header_names: $headerNames.prop('checked'),
+      replace_script_display: $scriptDisplay.prop('checked'),
       replace_echo_theater: $echoTheater.prop('checked'),
       replace_qianye_theater: $qianyeTheater.prop('checked'),
       image_replace_whole_word: display_replace_mode === 'image_only',
@@ -4519,6 +4538,7 @@ function init() {
   const pWin = window.parent ?? window;
   const pDoc = pWin.document ?? document;
   const destroyCodeBlockCopyEnhancer = createCodeBlockCopyEnhancer(getSettings, pDoc);
+  const scriptDisplay = createScriptDisplay(pDoc, getScriptId());
   let echoSettings = getSettings();
   let echoMatcher: CompiledMatcher | null = null;
   const echoTheaterEnhancer = createEchoTheaterEnhancer(
@@ -4664,6 +4684,21 @@ function init() {
     observedDisplayedMessageElements.clear();
   };
 
+  const refreshDisplay = (s: Settings) => {
+    const matcher = s.enabled && s.replace_script_display ? compileMatcher(buildRules(s)) : null;
+    applyToAllVisible(s);
+    scriptDisplay.refresh(
+      matcher
+        ? (node, root) =>
+            shouldSkipReplacementElement(node.parentElement ?? root, root)
+              ? null
+              : replacementFragment(node, matcher, s)
+        : null,
+    );
+    echoTheaterEnhancer.reapply();
+    qianyeTheaterEnhancer.reapply();
+  };
+
   let messageApplyGeneration = 0;
   const reapply = async () => {
     const chatScope = getPersistentChatScope();
@@ -4677,9 +4712,7 @@ function init() {
     }
     if (destroyed || chatScope !== getPersistentChatScope() || generation !== messageApplyGeneration) return;
     queueChangedDisplayedMessagesForRefresh(patches);
-    applyToAllVisible(s);
-    echoTheaterEnhancer.reapply();
-    qianyeTheaterEnhancer.reapply();
+    refreshDisplay(s);
   };
 
   const pendingMessageIds = new Set<number>();
@@ -4764,6 +4797,7 @@ function init() {
   };
 
   const handleChatChanged = () => {
+    scriptDisplay.setStreaming(false);
     messageApplyGeneration++;
     pendingMessageIds.clear();
     clearAllPendingDisplayedMessageRefreshes();
@@ -4872,6 +4906,19 @@ function init() {
   );
 
   stopList.push(eventOn(tavern_events.CHAT_CHANGED, handleChatChanged).stop);
+  // 切换用户时只重新匹配显示规则，不触发正文写回。
+  const updatePersona = () => {
+    if (!destroyed && getSettings().enabled) refreshDisplay(getSettings());
+  };
+  stopList.push(
+    eventOn('persona_changed', updatePersona).stop,
+    eventOn('persona_renamed', updatePersona).stop,
+    eventOn(tavern_events.GENERATION_STARTED, (_type, _options, dryRun) => {
+      if (!dryRun) scriptDisplay.setStreaming(true);
+    }).stop,
+    eventOn(tavern_events.GENERATION_ENDED, () => scriptDisplay.setStreaming(false)).stop,
+    eventOn(tavern_events.GENERATION_STOPPED, () => scriptDisplay.setStreaming(false)).stop,
+  );
 
   void reapply().catch(error => {
     console.error(`${LOG_PREFIX} 初始化同步失败`, error);
@@ -4886,6 +4933,7 @@ function init() {
     clearAllPendingDisplayedMessageRefreshes();
     nestedMessageIframeMountObserver?.disconnect();
     nestedMessageIframeMountObserver = null;
+    scriptDisplay.refresh(null);
     destroyCodeBlockCopyEnhancer();
     destroyNestedIframeDisplayEnhancements(true);
     echoTheaterEnhancer.destroy(true);
